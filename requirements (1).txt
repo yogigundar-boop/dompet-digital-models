@@ -1,9 +1,0 @@
-streamlit
-pandas
-numpy
-scikit-learn
-nltk
-requests
-openpyxl
-google-play-scraper
-imbalanced-learn
