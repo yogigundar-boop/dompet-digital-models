@@ -4,7 +4,7 @@ import requests
 import pandas as pd
 import nltk
 
-# Download NLTK data di awal — wajib untuk Streamlit Cloud
+# Download NLTK data — wajib untuk Streamlit Cloud
 nltk.download('stopwords', quiet=True)
 
 from io import BytesIO
@@ -12,20 +12,15 @@ from nltk.corpus import stopwords
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.svm import LinearSVC
 
-# ─────────────────────────────────────────────
-# KONFIGURASI HALAMAN
-# ─────────────────────────────────────────────
 st.set_page_config(
     page_title="Analisis Sentimen Dompet Digital",
     page_icon="💳",
     layout="centered"
 )
 
-# ─────────────────────────────────────────────
-# LOAD MODEL (di-cache agar hanya berjalan sekali)
-# ─────────────────────────────────────────────
 @st.cache_resource(show_spinner="⚙️ Memuat kamus & melatih model... (hanya sekali)")
 def load_model():
+
     # 1. Kamus normalisasi
     url_kamus = "https://github.com/analysisdatasentiment/kamus_kata_baku/raw/main/kamuskatabaku.xlsx"
     resp = requests.get(url_kamus, timeout=30)
@@ -65,41 +60,7 @@ def load_model():
         pd.to_numeric(neg_df[1], errors="coerce").fillna(0)
     ))
 
-    # 3. Scrape data Google Play Store
-    from google_play_scraper import reviews, Sort
-    APPS = {
-        "GoPay": "com.gojek.gopay",
-        "OVO":   "ovo.id",
-        "Dana":  "id.dana",
-    }
-    TARGET = 500
-
-    def scrape(app_name, app_id, jumlah=TARGET):
-        semua, token = [], None
-        while len(semua) < jumlah:
-            ambil = min(200, jumlah - len(semua))
-            try:
-                hasil, token = reviews(
-                    app_id, lang="id", country="id",
-                    sort=Sort.NEWEST, count=ambil,
-                    continuation_token=token
-                )
-                if not hasil:
-                    break
-                semua.extend(hasil)
-                if token is None:
-                    break
-            except Exception:
-                break
-        df = pd.DataFrame(semua)[["content"]]
-        df.columns = ["ulasan"]
-        df["aplikasi"] = app_name
-        return df
-
-    frames = [scrape(n, i) for n, i in APPS.items()]
-    df = pd.concat(frames, ignore_index=True)
-
-    # 4. Preprocessing
+    # 3. Preprocessing functions
     stop_words = set(stopwords.words("indonesian")) | {
         "ya", "iya", "sih", "deh", "nih", "loh", "kok", "dong",
         "ok", "oke", "cs", "nya", "si", "bang", "kak", "mas", "mbak",
@@ -129,14 +90,54 @@ def load_model():
     def preprocess(text):
         return hapus_sw(norm(cleaning(text).lower()))
 
-    df = df.dropna(subset=["ulasan"])
-    df = df[df["ulasan"].apply(lambda x: len(str(x).split()) >= 3)]
-    df["hasil_preprocessing"] = df["ulasan"].apply(preprocess)
-    df = df[df["hasil_preprocessing"].str.strip().str.len() > 0]
+    # 4. Scrape data Google Play Store
+    from google_play_scraper import reviews, Sort
+    APPS = {
+        "GoPay": "com.gojek.gopay",
+        "OVO":   "ovo.id",
+        "Dana":  "id.dana",
+    }
+    TARGET = 500
 
-    # 5. Labeling InSet
+    def scrape(app_name, app_id, jumlah=TARGET):
+        semua, token = [], None
+        while len(semua) < jumlah:
+            ambil = min(200, jumlah - len(semua))
+            try:
+                hasil, token = reviews(
+                    app_id, lang="id", country="id",
+                    sort=Sort.NEWEST, count=ambil,
+                    continuation_token=token
+                )
+                if not hasil:
+                    break
+                semua.extend(hasil)
+                if token is None:
+                    break
+            except Exception:
+                break
+        if not semua:
+            return pd.DataFrame(columns=["ulasan", "aplikasi"])
+        df = pd.DataFrame(semua)[["content"]].copy()
+        df.columns = ["ulasan"]
+        df["aplikasi"] = app_name
+        return df
+
+    frames = [scrape(n, i) for n, i in APPS.items()]
+    df = pd.concat(frames, ignore_index=True)
+
+    if df.empty:
+        raise RuntimeError("Scraping gagal — tidak ada data yang berhasil diambil.")
+
+    # 5. Filter & preprocessing
+    df = df.dropna(subset=["ulasan"])
+    df = df[df["ulasan"].apply(lambda x: len(str(x).split()) >= 3)].copy()
+    df["hasil_preprocessing"] = df["ulasan"].apply(preprocess)
+    df = df[df["hasil_preprocessing"].str.strip().str.len() > 0].copy()
+
+    # 6. Labeling InSet
     def skor_inset(text):
-        s = 0
+        s = 0.0
         for w in str(text).split():
             if w in pos_dict:
                 s += float(pos_dict[w])
@@ -148,20 +149,22 @@ def load_model():
     df["Sentimen"] = df["skor"].apply(
         lambda s: "Positif" if s > 0 else ("Negatif" if s < 0 else None)
     )
-    df = df[df["Sentimen"].notna()]
+    df = df[df["Sentimen"].notna()].copy()
 
-    # 6. Undersampling & Train
+    if df.empty or "Sentimen" not in df.columns:
+        raise RuntimeError("Tidak ada data berlabel setelah proses InSet — coba jalankan ulang.")
+
+    # 7. Undersampling — pandas-2.x safe
     min_n = df["Sentimen"].value_counts().min()
-    df_bal = (
-        df.groupby("Sentimen", group_keys=False)
-        .apply(lambda x: x.sample(n=min_n, random_state=42))
-        .sample(frac=1, random_state=42)
-        .reset_index(drop=True)
-    )
+    groups = []
+    for label, group in df.groupby("Sentimen"):
+        groups.append(group.sample(n=min_n, random_state=42))
+    df_bal = pd.concat(groups).sample(frac=1, random_state=42).reset_index(drop=True)
 
     X = df_bal["hasil_preprocessing"].astype(str)
     y = df_bal["Sentimen"]
 
+    # 8. Train TF-IDF + SVM
     tfidf = TfidfVectorizer(
         max_features=10000, ngram_range=(1, 3),
         sublinear_tf=True, min_df=2, max_df=0.95
@@ -172,8 +175,8 @@ def load_model():
     svm.fit(X_tfidf, y)
 
     return tfidf, svm, preprocess, {
-        "positif": len(y[y == "Positif"]),
-        "negatif": len(y[y == "Negatif"])
+        "positif": int((y == "Positif").sum()),
+        "negatif": int((y == "Negatif").sum())
     }
 
 
@@ -183,12 +186,15 @@ def load_model():
 st.title("💳 Analisis Sentimen Ulasan Dompet Digital")
 st.caption("GoPay · OVO · Dana — model SVM + TF-IDF, labeling InSet Lexicon")
 
-tfidf, svm_model, preprocess_fn, stats = load_model()
-
-st.success(
-    f"✅ Model siap! Data latih: **{stats['positif'] + stats['negatif']} ulasan** "
-    f"({stats['positif']} positif · {stats['negatif']} negatif)"
-)
+try:
+    tfidf, svm_model, preprocess_fn, stats = load_model()
+    st.success(
+        f"✅ Model siap! Data latih: **{stats['positif'] + stats['negatif']} ulasan** "
+        f"({stats['positif']} positif · {stats['negatif']} negatif)"
+    )
+except Exception as e:
+    st.error(f"❌ Gagal memuat model: {e}")
+    st.stop()
 
 st.divider()
 
