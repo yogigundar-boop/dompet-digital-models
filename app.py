@@ -3,6 +3,10 @@ import re
 import requests
 import pandas as pd
 import nltk
+
+# Download NLTK data di awal — wajib untuk Streamlit Cloud
+nltk.download('stopwords', quiet=True)
+
 from io import BytesIO
 from nltk.corpus import stopwords
 from sklearn.feature_extraction.text import TfidfVectorizer
@@ -18,23 +22,10 @@ st.set_page_config(
 )
 
 # ─────────────────────────────────────────────
-# FUNGSI PREPROCESSING
+# LOAD MODEL (di-cache agar hanya berjalan sekali)
 # ─────────────────────────────────────────────
-def download_nltk():
-    try:
-        stopwords.words("indonesian")
-    except LookupError:
-        nltk.download("stopwords", quiet=True)
-
 @st.cache_resource(show_spinner="⚙️ Memuat kamus & melatih model... (hanya sekali)")
 def load_model():
-    """
-    Load kamus, kamus InSet, lalu scrape data langsung dari
-    Google Play Store untuk melatih model SVM.
-    Semua di-cache — hanya berjalan sekali per sesi.
-    """
-    download_nltk()
-
     # 1. Kamus normalisasi
     url_kamus = "https://github.com/analysisdatasentiment/kamus_kata_baku/raw/main/kamuskatabaku.xlsx"
     resp = requests.get(url_kamus, timeout=30)
@@ -81,7 +72,7 @@ def load_model():
         "OVO":   "ovo.id",
         "Dana":  "id.dana",
     }
-    TARGET = 500  # dikurangi agar loading cepat; naikkan jika butuh akurasi lebih tinggi
+    TARGET = 500
 
     def scrape(app_name, app_id, jumlah=TARGET):
         semua, token = [], None
@@ -180,7 +171,10 @@ def load_model():
     svm = LinearSVC(C=1.0, class_weight="balanced", max_iter=3000, random_state=42)
     svm.fit(X_tfidf, y)
 
-    return tfidf, svm, preprocess, {"positif": len(y[y == "Positif"]), "negatif": len(y[y == "Negatif"])}
+    return tfidf, svm, preprocess, {
+        "positif": len(y[y == "Positif"]),
+        "negatif": len(y[y == "Negatif"])
+    }
 
 
 # ─────────────────────────────────────────────
